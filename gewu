@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""gewu: conventions for doing research with agents. This script installs and checks them."""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parent          # the gewu repository, or .gewu/ in a project
+BEGIN, END = "<!-- gewu:begin -->", "<!-- gewu:end -->"
+IGNORE_BEGIN, IGNORE_END = "# gewu:begin", "# gewu:end"
+HOOK_LINE = "[ ! -f .gewu/manifest.json ] || python3 .gewu/gewu check --hook || exit 1  # gewu"
+KEEP = ("preferences.md",)   # belongs to the project once installed; never overwritten
+DIRS = ("reports", "work", "lib", "refs")
+TYPES = ("start", "change", "ruled-out", "oddity", "dropped")
+MAX_MB = 5
+MEDIA = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".html", ".htm")
+DOCS = (".md", ".markdown", ".rst", ".html", ".htm", ".pdf", ".docx")
+ROOT_DOCS = re.compile(r"(README|AGENTS|CLAUDE|GEMINI|LICENSE|CONTRIBUTING|CHANGELOG)(?![a-z])", re.I)
+
+
+class Stop(Exception):
+    """Give the reason and exit."""
+
+
+# ── reading and writing ──────────────────────────────────────
+
+def read(path):
+    """Read text so that it can be restored byte for byte: newlines untouched, non-UTF-8 bytes carried through."""
+    with open(str(path), encoding="utf-8", errors="surrogateescape", newline="") as f:
+        return f.read()
+
+
+def write(path, data, mode=None):
+    """Write through a symlink to its target; write a temporary file and swap it in, so an interruption leaves no half file."""
+    path = Path(os.path.realpath(str(path)))
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogateescape")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
+    tmp = path.with_name(path.name + ".gewu-tmp")
+    tmp.write_bytes(data)
+    tmp.chmod(mode)
+    os.replace(str(tmp), str(path))
+
+
+def sha(data):
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogateescape")
+    return hashlib.sha256(data).hexdigest()
+
+
+def git(root, *args):
+    try:
+        r = subprocess.run(["git", "-C", str(root), "-c", "core.quotePath=false"] + list(args),
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return None
+    return r.stdout.decode("utf-8", "surrogateescape") if r.returncode == 0 else None
+
+
+def exists(path):
+    return os.path.lexists(str(path))
+
+
+def inside(path, root):
+    real, top = os.path.realpath(str(path)), os.path.realpath(str(root))
+    return real == top or real.startswith(top + os.sep)
+
+
+# ── marked blocks of text ────────────────────────────────────
+
+def find_block(text, begin, end):
+    """Return (start, end), or None if absent. Stop when the markers do not pair up; do not guess."""
+    if begin not in text and end not in text:
+        return None
+    if text.count(begin) != 1 or text.count(end) != 1 or text.index(begin) > text.index(end):
+        raise Stop("the gewu begin and end markers do not pair up; fix them by hand first")
+    return text.index(begin), text.index(end) + len(end)
+
+
+def norm(text):
+    return text.replace("\r\n", "\n")
+
+
+def add_block(text, block):
+    """Append at the end. Return the new text and the separator, which uninstall needs to restore the original."""
+    eol = "\r\n" if "\r\n" in text else "\n"
+    sep = "" if not text else eol if text.endswith("\n") else eol * 2
+    return text + sep + block.replace("\n", eol) + eol, sep
+
+
+def cut_block(text, span, sep):
+    start, stop = span
+    if sep and text[:start].endswith(sep):
+        start -= len(sep)
+    if text.startswith("\r\n", stop):
+        stop += 2
+    elif text.startswith("\n", stop):
+        stop += 1
+    return text[:start] + text[stop:]
+
+
+# ── install ──────────────────────────────────────────────────
+
+class Place:
+    """Where to install: a project, or the home directory."""
+
+    def __init__(self, root, is_global=False):
+        self.root, self.is_global = Path(root), is_global
+        self.dir = self.root / ".gewu"
+        self.file = self.dir / "manifest.json"
+        self.old = {}
+        if self.file.is_file():
+            try:
+                self.old = json.loads(read(self.file))
+            except ValueError:
+                raise Stop("%s is not valid JSON; fix or delete it first" % self.file)
+
+    def show(self, path):
+        rel = os.path.relpath(str(path), str(self.root))
+        return ("~/" if self.is_global else "") + rel
+
+
+def project_root(start):
+    top = git(start, "rev-parse", "--show-toplevel")
+    return Path(top.rstrip("\n")) if top else Path(start).resolve()
+
+
+def find_project(start):
+    """The nearest project above here with gewu installed; otherwise the root of the git repository."""
+    here = Path(start).resolve()
+    home = Path(os.path.realpath(os.path.expanduser("~")))
+    for d in [here] + list(here.parents):
+        if d != home and (d / ".gewu" / "manifest.json").is_file():
+            return d
+    return project_root(here)
+
+
+def components():
+    """The files that get installed: {path relative to .gewu/: source file}. Skills are whatever is in the directory."""
+    out = {"gewu": SRC / "gewu"}
+    for top in ("skills", "templates"):
+        for p in sorted((SRC / top).rglob("*")):
+            if p.is_file() and not any(x.startswith(".") or x == "__pycache__" for x in p.relative_to(SRC).parts):
+                out[p.relative_to(SRC).as_posix()] = p
+    out["preferences.md"] = SRC / "preferences.md"
+    return out
+
+
+def skill_names():
+    return sorted(p.parent.name for p in (SRC / "skills").glob("*/SKILL.md"))
+
+
+class Plan:
+    """Work out every change first, then carry them out together. --dry-run only prints."""
+
+    def __init__(self, place, force, gone=()):
+        self.place, self.force = place, force
+        self.gone = set(gone)      # in a dry run, files the old-version cleanup would delete count as gone
+        old = place.old
+        self.steps, self.notes, self.kept, self.problems = [], [], [], []
+        self.new = {"version": 1, "source": source_commit(), "files": {}, "kept": {}, "links": {},
+                    "blocks": {}, "created_files": dict(old.get("created_files", {})),
+                    "created_dirs": list(old.get("created_dirs", []))}
+
+    def do(self, label, fn, *args):
+        self.steps.append((label, fn, args))
+
+    def mkdir(self, path):
+        """Register the directories about to be created; uninstall removes only these, and only when empty."""
+        todo = []
+        while not exists(path) and path != self.place.root:
+            rel = path.relative_to(self.place.root).as_posix()
+            if rel not in self.new["created_dirs"]:
+                todo.append(rel)
+            path = path.parent
+        self.new["created_dirs"] += reversed(todo)
+
+    # components
+    def files(self):
+        p, old = self.place, self.place.old.get("files", {})
+        parts = components()
+        for rel, src in parts.items():
+            dst, data = p.dir / rel, src.read_bytes()
+            if rel in KEEP:
+                self.keep_file(rel, dst, data)
+                continue
+            if dst not in self.gone and not inside(dst, p.dir):
+                self.problems.append("%s is a link to somewhere else; left alone" % p.show(dst))
+                continue
+            have = dst.read_bytes() if dst.is_file() and dst not in self.gone else None
+            mode = 0o755 if rel == "gewu" else 0o644
+            self.new["files"][rel] = sha(data)
+            if have == data:
+                continue
+            if have is None:
+                self.do("create " + p.show(dst), write, dst, data, mode)
+            elif sha(have) == old.get(rel) or self.force:
+                self.do(("update " if sha(have) == old.get(rel) else "overwrite ") + p.show(dst), write, dst, data, mode)
+            else:
+                self.new["files"][rel] = old.get(rel, "")
+                more = ", and gewu has a newer version too" if old.get(rel) not in (None, sha(data)) else ""
+                self.kept.append(p.show(dst) + more)
+        for rel, h in old.items():
+            dst = p.dir / rel
+            if rel in parts or not dst.is_file():
+                continue
+            if sha(dst.read_bytes()) == h or self.force:
+                self.do("delete %s (no longer in the new version)" % p.show(dst), remove_file, dst, p.dir)
+            else:
+                self.new["files"][rel] = h
+                self.kept.append(p.show(dst) + ", which the new version no longer has")
+
+    def keep_file(self, rel, dst, data):
+        seen = self.place.old.get("kept", {}).get(rel)
+        self.new["kept"][rel] = sha(data)
+        if not dst.is_file():
+            self.do("create " + self.place.show(dst), write, dst, data, 0o644)
+        elif seen and seen != sha(data):
+            self.notes.append("%s has changed in the gewu repository. Your copy was left alone; compare the two and take over what you need" % rel)
+
+    # skill entries
+    def links(self):
+        p, old, parents = self.place, self.place.old.get("links", {}), {}
+        for top in (".agents/skills", ".claude/skills"):
+            parent = p.root / top
+            if not p.is_global and not inside(parent, p.root):
+                raise Stop("%s points outside the project; installing there would affect other projects" % top)
+            real = os.path.realpath(str(parent))
+            if real in parents:        # both directories are really the same one
+                continue
+            parents[real] = top
+            self.mkdir(parent)
+            for name in skill_names():
+                rel, link = top + "/" + name, parent / name
+                target = os.path.relpath(os.path.realpath(str(p.dir / "skills" / name)), real)
+                have = os.readlink(str(link)) if link.is_symlink() else None
+                if have == target:
+                    self.new["links"][rel] = target
+                elif not exists(link) or link in self.gone or (have and have == old.get(rel)):
+                    self.new["links"][rel] = target
+                    self.do("link %s -> %s" % (p.show(link), target), make_link, link, target)
+                else:
+                    self.problems.append("%s already exists and was not installed by gewu; left alone. This skill is not installed there" % p.show(link))
+        for rel, target in old.items():
+            link = p.root / rel
+            if rel not in self.new["links"] and link.is_symlink() and os.readlink(str(link)) == target \
+                    and link.name not in skill_names():
+                self.do("delete %s (no longer in the new version)" % p.show(link), link.unlink)
+
+    # marked blocks
+    def block(self, rel, body, begin=BEGIN, end=END):
+        p = self.place
+        path, old = p.root / rel, p.old.get("blocks", {}).get(rel)
+        if not p.is_global and not inside(path, p.root):
+            raise Stop("%s points outside the project; not changing it" % rel)
+        block = "%s\n%s\n%s" % (begin, body.strip("\n"), end)
+        if not path.is_file():
+            if exists(path):
+                raise Stop("%s is not a regular file, or is a broken link" % p.show(path))
+            self.mkdir(path.parent)
+            self.new["blocks"][rel] = {"sha": sha(block), "sep": "", "created": True}
+            self.do("create " + p.show(path), write, path, block + "\n")
+            return block + "\n"
+        text = read(path)
+        try:
+            span = find_block(text, begin, end)
+        except Stop as e:
+            raise Stop("%s: %s" % (p.show(path), e))
+        if span is None:
+            text, sep = add_block(text, block)
+            self.new["blocks"][rel] = {"sha": sha(block), "sep": sep, "created": False}
+            self.do("append the marked gewu block to %s" % p.show(path), write, path, text)
+            return text
+        have = norm(text[span[0]:span[1]])
+        rec = dict(old or {"sep": "", "created": False}, sha=sha(block))
+        self.new["blocks"][rel] = rec
+        if have == block:
+            return text
+        if (old and sha(have) == old["sha"]) or self.force:
+            text = text[:span[0]] + (block.replace("\n", "\r\n") if "\r\n" in text else block) + text[span[1]:]
+            self.do("update the gewu block in %s" % p.show(path), write, path, text)
+        else:
+            rec["sha"] = old["sha"] if old else ""
+            self.kept.append("the gewu block in %s" % p.show(path))
+        return text
+
+    def own_file(self, rel, text):
+        """A file created only if the project does not have it."""
+        path = self.place.root / rel
+        if not exists(path):
+            self.new["created_files"][rel] = sha(text)
+            self.do("create " + self.place.show(path), write, path, text)
+
+    def finish(self, dry):
+        for label, fn, args in self.steps:
+            print(("would " if dry else "") + label)
+            if not dry:
+                fn(*args)
+        if not self.steps:
+            print("Nothing to change.")
+        if self.kept:
+            print("\nChanged locally, not overwritten. Add --force to use gewu's version:")
+            print("\n".join("  " + x for x in self.kept))
+        if self.notes:
+            print("\nNote:")
+            print("\n".join("  " + x for x in self.notes))
+        if self.problems:
+            print("\nNot installed:")
+            print("\n".join("  " + x for x in self.problems))
+        if not dry:
+            for rel, rec in self.place.old.get("blocks", {}).items():
+                self.new["blocks"].setdefault(rel, rec)
+            text = json.dumps(self.new, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
+            if not self.place.file.is_file() or read(self.place.file) != text:
+                write(self.place.file, text, 0o644)
+        return 1 if self.problems else 0
+
+
+def make_link(link, target):
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        link.unlink()
+    os.symlink(target, str(link))
+
+
+def remove_file(path, stop):
+    path.unlink()
+    while path.parent != stop and not any(path.parent.iterdir()):
+        path = path.parent
+        path.rmdir()
+
+
+def source_commit():
+    head = git(SRC, "rev-parse", "HEAD")
+    if not head:
+        return "unknown"
+    return head.strip() + (" plus uncommitted changes" if git(SRC, "status", "--porcelain") else "")
+
+
+def refers_agents(text):
+    """Whether CLAUDE.md imports AGENTS.md. Imports inside code blocks and inline code do not take effect."""
+    return any(re.search(r"(^|\s)@(\./)?AGENTS\.md(?![\w/.-])", re.sub(r"`[^`]*`", "", line)) for _, line in prose(text))
+
+
+def cmd_install(a):
+    if not (SRC / "agents-block.md").is_file():
+        raise Stop("this is the copy installed in a project. Install and update with the gewu in the gewu repository")
+    if a.is_global and (a.hook or a.migrate):
+        raise Stop("--global cannot be combined with --hook or --migrate")
+    home, gone = Path(os.path.expanduser("~")), []
+    if a.is_global:
+        root = home
+    else:
+        if not Path(a.dir).is_dir():
+            raise Stop("no such directory: %s" % a.dir)
+        root = project_root(a.dir)
+        if (root / "agents-block.md").is_file() and (root / "skills" / "gewu-note").is_dir():
+            raise Stop("this is the gewu repository, not a project to install into")
+        if os.path.realpath(str(root)) == os.path.realpath(str(home)):
+            raise Stop("this is the home directory. For a global install use gewu install --global")
+        found = legacy(root)
+        gone = [fn.__self__ for _, fn, _ in found if hasattr(fn, "__self__")]
+        if found and not a.migrate:
+            print("This project has an old version of gewu, which left these behind:")
+            print("\n".join("  " + label for label, _, _ in found))
+            raise Stop("nothing was changed. gewu install --migrate cleans up the above and installs the new version")
+        for label, fn, args in found:
+            print(("would " if a.dry_run else "") + label)
+            if not a.dry_run:
+                fn(*args)
+        if found and a.dry_run:
+            print("After the cleanup, the new version is installed:")
+    place = Place(root, a.is_global)
+    if place.dir.is_symlink():
+        raise Stop(".gewu is a symlink; not installing into it")
+    plan = Plan(place, a.force, gone)
+    plan.files()
+    plan.links()
+    body = read(SRC / "agents-block.md")
+    if a.is_global:
+        body = body.replace(".gewu/gewu", "~/.gewu/gewu")
+        done = set()
+        for rel in (".claude/CLAUDE.md", ".codex/AGENTS.md", ".pi/agent/AGENTS.md", ".gemini/AGENTS.md"):
+            real = os.path.realpath(str(root / rel))
+            if real not in done:
+                done.add(real)
+                plan.block(rel, body)
+        if (root / ".codex" / "AGENTS.override.md").exists():
+            plan.notes.append("~/.codex/AGENTS.override.md exists. Codex reads only that and will not see these conventions")
+    else:
+        install_project(plan, root, body, a.hook)
+    code = plan.finish(a.dry_run)
+    if not a.dry_run and not code and plan.steps:
+        print("\nInstalled. It takes effect in new sessions.")
+    return code
+
+
+def install_project(plan, root, body, hook):
+    text = plan.block("AGENTS.md", body)
+    size = len(text.encode("utf-8", "surrogateescape"))
+    if size > 24000:
+        plan.notes.append("AGENTS.md is %d bytes. Antigravity reads only the first 24,000 bytes and Codex at most 32 KiB in total, "
+                          "so the conventions at the end may not be read" % size)
+    claude = root / "CLAUDE.md"
+    if not exists(claude):
+        plan.own_file("CLAUDE.md", "@AGENTS.md\n")
+    elif not claude.is_file():
+        raise Stop("CLAUDE.md is not a regular file, or is a broken link")
+    elif os.path.realpath(str(claude)) != os.path.realpath(str(root / "AGENTS.md")):
+        if BEGIN in read(claude) or not refers_agents(read(claude)):
+            plan.block("CLAUDE.md", "@AGENTS.md")
+    if exists(root / "AGENTS.override.md") and root / "AGENTS.override.md" not in plan.gone:
+        plan.notes.append("AGENTS.override.md exists. Codex and pi read only that and will not see the conventions in AGENTS.md")
+    if not any(x.is_file() and x.name.lower() == "readme.md" for x in root.iterdir()):
+        plan.own_file("README.md", read(SRC / "templates" / "README.md"))
+    for d in DIRS:
+        path = root / d
+        if not exists(path):
+            plan.mkdir(path)
+            plan.do("create %s/" % d, make_dir, path)
+    if git(root, "rev-parse", "--git-dir") is None:
+        if hook:
+            plan.problems.append("not a git repository; the commit hook was not installed")
+        return
+    plan.block(".gitignore", "work/**/out/", IGNORE_BEGIN, IGNORE_END)
+    ignored = [] if plan.gone else [x for x in (".gewu/gewu", ".agents/skills/gewu-note", ".claude/skills/gewu-note", "AGENTS.md", "CLAUDE.md")
+               if git(root, "check-ignore", "-q", "--no-index", x) is not None]
+    if ignored:
+        plan.notes.append("git ignores these, so they will not be committed: " + ", ".join(ignored))
+    if hook:
+        install_hook(plan, root)
+
+
+def make_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def hooks_dir(root):
+    out = git(root, "rev-parse", "--git-path", "hooks")
+    return Path(os.path.join(str(root), out.rstrip("\n"))) if out else None
+
+
+def install_hook(plan, root):
+    """The hook is not in the manifest: the manifest is committed, the hook belongs to this clone alone."""
+    folder = hooks_dir(root)
+    common = os.path.join(str(root), git(root, "rev-parse", "--git-common-dir").rstrip("\n"))
+    if not inside(folder, common) and not inside(folder, root):
+        plan.problems.append("git's hooks directory is outside the repository (core.hooksPath) and other repositories use it too; the commit hook was not installed")
+        return
+    path = folder / "pre-commit"
+    if not exists(path):
+        plan.do("create the pre-commit hook", write, path, "#!/bin/sh\n" + HOOK_LINE + "\n", 0o755)
+        return
+    text = read(path)
+    if HOOK_LINE in text:
+        return
+    first, _, rest = text.partition("\n")
+    if not re.match(r"#!.*\b(sh|bash|zsh|dash)\b", first):
+        plan.problems.append("the existing pre-commit is not a shell script; the commit hook was not installed. Call .gewu/gewu check --hook from it yourself")
+        return
+    # goes first: the existing hook may end in exit or exec, and a line at the end would never run
+    mode = stat.S_IMODE(path.stat().st_mode) | 0o111
+    plan.do("add a line to the pre-commit hook", write, path, first + "\n" + HOOK_LINE + "\n" + rest, mode)
+
+
+# ── cleaning up an old install ───────────────────────────────
+
+OLD_EXCLUDES = ("/.gewu/", "/CLAUDE.local.md", "/AGENTS.override.md", "/.claude/skills/gewu", "/.agents/skills/gewu",
+                "/.claude/skills/gewu-*", "/.agents/skills/gewu-*", "# 格物（gewu）生成的本地文件")
+
+
+def legacy(root):
+    """What an old version left behind: [(label, function, arguments)]. Only what is recognisably its own work is listed."""
+    out = []
+
+    def drop(rel, why=""):
+        out.append(("delete %s%s" % (rel, why), (root / rel).unlink, ()))
+
+    for top in (".claude/skills", ".agents/skills"):
+        if (root / top).is_dir() and inside(root / top, root):
+            for p in sorted((root / top).iterdir()):
+                if p.is_symlink() and re.search(r"^/.*/skills/gewu(-[\w-]+)?/?$", os.readlink(str(p))) \
+                        and re.match(r"gewu(-|$)", p.name):
+                    drop("%s/%s" % (top, p.name), " (link to %s)" % os.readlink(str(p)))
+    old = root / ".gewu"
+    if old.is_dir() and not old.is_symlink():
+        for name in ("gewu", "project.md"):
+            if (old / name).is_symlink():
+                drop(".gewu/" + name, " (link to %s)" % os.readlink(str(old / name)))
+        for name in ("CONTEXT.md", "installed.json"):
+            if exists(old / name) and ((old / "installed.json").is_file() or not (old / "manifest.json").is_file()):
+                drop(".gewu/" + name)
+    local = root / "CLAUDE.local.md"
+    if local.is_file() and BEGIN in read(local):
+        text = read(local)
+        rest = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\r?\n?", "", text, flags=re.S)
+        if rest.strip():
+            out.append(("remove the gewu block from CLAUDE.local.md and keep the rest", write, (local, rest)))
+        else:
+            drop("CLAUDE.local.md", " (it holds only the gewu import)")
+    override = root / "AGENTS.override.md"
+    if override.is_file() and read(override).startswith(BEGIN):
+        drop("AGENTS.override.md", " (a copy of AGENTS.md made by the old version)")
+    if git(root, "rev-parse", "--git-dir") is None:
+        return out
+    for rel in (git(root, "ls-files", "-z", "-c", "-o", "--", ".gitignore", "*/.gitignore") or "").split("\0"):
+        if rel and (root / rel).is_file() and read(root / rel).startswith(("# Generated by gewu", "# 由格物生成")):
+            drop(rel, " (ignore rules made by the old version)")
+    folder = hooks_dir(root)
+    for name in ("pre-commit", "pre-merge-commit"):
+        path = folder / name
+        if not path.is_file():
+            continue
+        text = read(path)
+        rest = "".join(x for x in text.splitlines(True) if not (".gewu/gewu guard" in x and x.rstrip().endswith("# gewu")))
+        if rest != text:
+            if re.sub(r"^#!.*", "", rest).strip():
+                out.append(("remove the gewu line from the %s hook and keep the rest" % name, write, (path, rest)))
+            else:
+                out.append(("delete the %s hook (it holds only the gewu line)" % name, path.unlink, ()))
+    exclude = os.path.join(str(root), git(root, "rev-parse", "--git-path", "info/exclude").rstrip("\n"))
+    if os.path.isfile(exclude):
+        lines = read(exclude).splitlines(True)
+        rest = [x for x in lines if x.strip() not in OLD_EXCLUDES]
+        if rest != lines:
+            out.append(("remove gewu's %d lines from .git/info/exclude, or the new .gewu/ could not be committed" % (len(lines) - len(rest)),
+                        write, (exclude, "".join(rest))))
+    return out
+
+
+# ── uninstall ────────────────────────────────────────────────
+
+def cmd_uninstall(a):
+    root = Path(os.path.expanduser("~")) if a.is_global else find_project(a.dir)
+    place = Place(root, a.is_global)
+    man = place.old
+    if not man:
+        if not a.is_global and legacy(root):
+            raise Stop("this is an old version. Run gewu install --migrate to move to the new one, then uninstall")
+        raise Stop("gewu is not installed in %s" % root)
+    dry, kept = a.dry_run, []
+
+    def act(label, fn, *args):
+        print(("would " if dry else "") + label)
+        if not dry:
+            fn(*args)
+
+    for rel, target in sorted(man["links"].items()):
+        link = root / rel
+        if link.is_symlink() and os.readlink(str(link)) == target:
+            act("delete " + place.show(link), link.unlink)
+        elif exists(link):
+            kept.append(place.show(link) + ", no longer the link gewu installed")
+    for rel, rec in sorted(man["blocks"].items()):
+        path = root / rel
+        marks = (IGNORE_BEGIN, IGNORE_END) if rel == ".gitignore" else (BEGIN, END)
+        if not path.is_file():
+            continue
+        text = read(path)
+        try:
+            span = find_block(text, *marks)
+        except Stop as e:
+            kept.append("%s: %s" % (place.show(path), e))
+            continue
+        if span is None:
+            continue
+        if sha(norm(text[span[0]:span[1]])) != rec["sha"] and not a.force:
+            kept.append("the gewu block in %s, changed locally" % place.show(path))
+            continue
+        rest = cut_block(text, span, rec["sep"])
+        if rec["created"] and not rest.strip():
+            act("delete " + place.show(path), path.unlink)
+        else:
+            act("remove the gewu block from %s" % place.show(path), write, path, rest)
+    for rel, h in sorted(man["created_files"].items()):
+        path = root / rel
+        if path.is_file() and sha(path.read_bytes()) == h:
+            act("delete " + place.show(path), path.unlink)
+        elif path.is_file():
+            kept.append(place.show(path) + ", changed since it was installed")
+    if not a.is_global and git(root, "rev-parse", "--git-dir") is not None:
+        uninstall_hook(root, act, kept)
+    for rel, h in sorted(man["files"].items()):
+        path = place.dir / rel
+        if path.is_file() and (sha(path.read_bytes()) == h or a.force):
+            act("delete " + place.show(path), remove_file, path, place.dir)
+        elif path.is_file():
+            kept.append(place.show(path) + ", changed locally")
+    act("delete " + place.show(place.file), place.file.unlink)
+    if not dry:
+        for d in sorted(man["created_dirs"], key=len, reverse=True):
+            path = root / d
+            if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+                path.rmdir()
+    for name in KEEP:
+        if (place.dir / name).is_file():
+            kept.append(place.show(place.dir / name))
+    if kept:
+        print("\nKept:")
+        print("\n".join("  " + x for x in kept))
+    return 0
+
+
+def uninstall_hook(root, act, kept):
+    path = hooks_dir(root) / "pre-commit"
+    if not path.is_file() or HOOK_LINE not in read(path):
+        return
+    others = [x[9:] for x in (git(root, "worktree", "list", "--porcelain") or "").splitlines() if x.startswith("worktree ")]
+    if any(os.path.realpath(x) != os.path.realpath(str(root)) and os.path.isfile(os.path.join(x, ".gewu/manifest.json"))
+           for x in others):
+        kept.append("the commit hook, still used by other worktrees of this repository")
+        return
+    rest = read(path).replace(HOOK_LINE + "\n", "")
+    if rest == "#!/bin/sh\n":
+        act("delete the pre-commit hook", path.unlink)
+    else:
+        act("remove the gewu line from the pre-commit hook", write, path, rest)
+
+
+# ── check ────────────────────────────────────────────────────
+
+def prose(text):
+    """Skip code blocks; yield (line number, line)."""
+    fence = None
+    for n, line in enumerate(text.splitlines(), 1):
+        m = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if m and m.group(1).startswith(fence) and not m.group(2).strip():
+                fence = None
+        elif m:
+            fence = m.group(1)
+        else:
+            yield n, line
+
+
+def headings(text):
+    """[(line number, level, heading)]"""
+    out = []
+    for n, line in prose(text):
+        m = re.match(r" {0,3}(#{1,6})\s+(.*?)\s*#*\s*$", line)
+        if m:
+            out.append((n, len(m.group(1)), m.group(2)))
+    return out
+
+
+def rows(text):
+    """The data rows of a record: [list of cells]."""
+    out, body = [], False
+    for _, line in prose(text):
+        s = line.strip()
+        if not s.startswith("|"):
+            body = False
+            continue
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", s.strip("|"))]
+        if all(re.match(r":?-+:?$", c) for c in cells):
+            body = True
+        elif body:
+            out.append(cells)
+    return out
+
+
+def date_of(text):
+    m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)
+    try:
+        return datetime.date(*map(int, m.groups())) if m else None
+    except ValueError:
+        return None
+
+
+def lines_of(root):
+    # The source tree ships a blank record, not a research line.
+    return sorted(p.parent for p in root.glob("*/record.md")
+                  if not p.parent.name.startswith(".") and p.parent.name not in DIRS and p.parent != SRC / "templates")
+
+
+def merged_note(text):
+    """The line "Merged through <date> (first N rows)" at the top of a document, as (date, N)."""
+    m = re.search(r"Merged through\s*(\d{4}-\d{1,2}-\d{1,2})(?:[^\n]*?first\s*(\d+)\s*rows?)?", text, re.I)
+    return (date_of(m.group(1)), int(m.group(2)) if m.group(2) else None) if m else None
+
+
+def valid_mmdd(name):
+    m = re.match(r"(\d{2})(\d{2})-(\S+)$", name)
+    try:
+        return bool(m and datetime.date(2024, int(m.group(1)), int(m.group(2))))
+    except ValueError:
+        return False
+
+
+def check_lines(root, info, errors, warns):
+    all_text = ""
+    lines = lines_of(root)
+    info.append("lines: %d" % len(lines))
+    for d in lines:
+        data = rows(read(d / "record.md"))
+        all_text += "".join("%s\n" % r for r in data)
+        info.append("  %s: %d rows" % (d.name, len(data)))
+        for i, r in enumerate(data, 1):
+            if len(r) != 4 or not date_of(r[0]) or r[3] not in TYPES:
+                warns.append("%s/record.md, row %d is incomplete: it needs four cells (date, what was seen, the idea, type), with type one of %s"
+                              % (d.name, i, ", ".join(TYPES)))
+        for p in sorted(d.rglob("*.md")):
+            if p.name in ("record.md", "README.md"):
+                continue
+            rel, note = p.relative_to(root).as_posix(), merged_note(read(p))
+            if note is None:
+                info.append('    %s: no "Merged through" line' % rel)
+                continue
+            day, count = note
+            left = len(data) - count if count is not None else sum(1 for r in data if date_of(r[0]) and date_of(r[0]) > day)
+            if left < 0:
+                warns.append("%s says the first %d rows are merged, but the record has only %d" % (rel, count, len(data)))
+            else:
+                info.append("    %s: %s" % (rel, "%d rows not merged yet" % left if left else "all rows merged"))
+        check_text(root, d, errors, warns)
+    return all_text
+
+
+def check_text(root, folder, errors, warns):
+    """Files people read: headings and figures."""
+    for p in sorted(folder.rglob("*.md")):
+        rel, heads = p.relative_to(root).as_posix(), headings(read(p))
+        for n, _, title in heads:
+            if re.search(r"[?？]\W*$", title):
+                errors.append("%s:%d heading is a question: %s" % (rel, n, title))
+        for title in same_subheads(heads):
+            warns.append("%s neighbouring sections use the same subheadings: %s" % (rel, title))
+    for p in sorted(folder.rglob("*.svg")):
+        rel = p.relative_to(root).as_posix()
+        for text, why in svg_notes(p):
+            warns.append("%s %s: %s" % (rel, why, text))
+
+
+def same_subheads(heads):
+    """At least half of the subheadings of two neighbouring sections are the same, and at least two."""
+    groups, out = [], []
+    for i, (_, level, _) in enumerate(heads):
+        subs = []
+        for _, lv, t in heads[i + 1:]:
+            if lv <= level:
+                break
+            if lv == level + 1:
+                subs.append(re.sub(r"^[\d.、\s]+", "", t))
+        groups.append((level, subs))
+    for level in {g[0] for g in groups}:
+        row = [g[1] for g in groups if g[0] == level]
+        for x, y in zip(row, row[1:]):
+            both = [t for t in x if t in y]
+            if len(both) >= 2 and len(both) * 2 >= min(len(x), len(y)) and ", ".join(both) not in out:
+                out.append(", ".join(both))
+    return out
+
+
+def svg_notes(path):
+    """What looks like a title or footnote written into the figure."""
+    try:
+        tree = ET.fromstring(path.read_bytes())
+    except ET.ParseError as e:
+        return [(str(e), "is not valid SVG")]
+    items, box = [], None
+    if tree.get("viewBox"):
+        try:
+            box = [float(x) for x in re.split(r"[\s,]+", tree.get("viewBox").strip())]
+        except ValueError:
+            pass
+
+    def number(s):
+        m = re.match(r"\s*(-?[\d.]+)", s or "")
+        return float(m.group(1)) if m else None
+
+    def walk(node, size):
+        size = number(node.get("font-size")) or size
+        m = re.search(r"font-size:\s*([\d.]+)", node.get("style", ""))
+        size = float(m.group(1)) if m else size
+        if node.tag.split("}")[-1] == "text":
+            text = " ".join("".join(node.itertext()).split())
+            if text:
+                items.append((text, size, number(node.get("y"))))
+            return
+        for child in node:
+            walk(child, size)
+
+    walk(tree, None)
+    out = []
+    sizes = sorted({s for _, s, _ in items if s}, reverse=True)
+    for text, size, y in items:
+        width = sum(2 if ord(c) > 0x2E80 else 1 for c in text)
+        top = box and len(box) == 4 and y is not None and y < box[1] + box[3] * 0.15
+        if re.match(r"(图|表|Fig(ure)?\.?)\s*\d+|(注|来源|说明|数据来源|Notes?|Source)\s*[：:]", text, re.I):
+            out.append((text, "seems to contain a title or footnote"))
+        elif len(sizes) > 1 and size == sizes[0] and sum(1 for x in items if x[1] == size) == 1 and top:
+            out.append((text, "seems to contain a title"))
+        elif width > 60:
+            out.append((text, "contains a long piece of text"))
+    return out
+
+
+def check_work(root, all_text, info, errors, warns):
+    work, count, loose = root / "work", 0, []
+    if not work.is_dir():
+        return
+    dirs = []
+    for p in sorted(work.iterdir()):
+        if p.name.startswith("."):
+            continue
+        if p.is_dir() and re.match(r"\d{4}-(0[1-9]|1[0-2])$", p.name):
+            dirs += [x for x in sorted(p.iterdir()) if not x.name.startswith(".")]
+        else:
+            dirs.append(p)
+    # match longer names first, or 0512-tile-drying would count as a reference to 0512-tile
+    names = "|".join(re.escape(x) for x in sorted((p.name for p in dirs if p.is_dir()), key=len, reverse=True))
+    used = set(re.findall(r"work/(?:\d{4}-\d{2}/)?(%s)(?![A-Za-z0-9_-])" % names, all_text)) if names else set()
+    for p in dirs:
+        rel = p.relative_to(root).as_posix()
+        if not p.is_dir():
+            if p.name.lower() != "readme.md":
+                warns.append("%s lies directly in work/; it belongs in the directory of a piece of work" % rel)
+            continue
+        count += 1
+        if not valid_mmdd(p.name):
+            errors.append("%s should be named MMDD-two-or-three-words, e.g. 0512-tile-drying" % rel)
+        readme = p / "README.md"
+        if not readme.is_file() or not read(readme).strip():
+            errors.append("%s has no README.md saying what will be done, what is expected and what would change your mind" % rel)
+        if p.name not in used:
+            loose.append(rel)
+    info.append("work/: %d pieces of work, %d not referenced by any row" % (count, len(loose)))
+    info.extend("  " + x for x in loose)
+
+
+def check_root(root, errors):
+    for p in sorted(root.iterdir()):
+        if root == SRC and p.name in KEEP:  # shipped defaults, not stray project documents
+            continue
+        if p.is_file() and p.suffix.lower() in DOCS and not p.name.startswith(".") and not ROOT_DOCS.match(p.name):
+            errors.append("%s is in the root directory; it belongs in a line directory, reports/, work/ or refs/" % p.name)
+
+
+def check_size(root, errors, warns):
+    """A large staged file is an error; one neither staged nor ignored is a warning. Images, PDFs and web pages are exempt."""
+    def big(name, size):
+        return size > MAX_MB * 1024 * 1024 and not name.lower().endswith(MEDIA)
+
+    base = "HEAD" if git(root, "rev-parse", "-q", "--verify", "HEAD") else git(root, "hash-object", "-t", "tree", "/dev/null").strip()
+    staged = git(root, "diff", "--cached", "--name-only", "--diff-filter=d", "--no-renames", "-z", base) or ""
+    for name in filter(None, staged.split("\0")):
+        size = git(root, "cat-file", "-s", ":" + name)
+        if size and big(name, int(size)):
+            errors.append("%s is %.1f MB, over the limit of %d MB. Do not commit it; put it in out/ of that piece of work" % (name, int(size) / 1048576, MAX_MB))
+    for name in filter(None, (git(root, "ls-files", "-z", "-o", "--exclude-standard") or "").split("\0")):
+        path = root / name
+        if path.is_file() and big(name, path.stat().st_size):
+            warns.append("%s is %.1f MB; not staged yet, but the commit would be blocked" % (name, path.stat().st_size / 1048576))
+
+
+def cmd_check(a):
+    root = find_project(a.dir)
+    if a.hook and not (root / ".gewu" / "manifest.json").is_file():
+        return 0
+    info, errors, warns = [], [], []
+    text = check_lines(root, info, errors, warns)
+    check_work(root, text, info, errors, warns)
+    check_root(root, errors)
+    if (root / "reports").is_dir():
+        check_text(root, root / "reports", errors, warns)
+    if git(root, "rev-parse", "--git-dir") is not None:
+        check_size(root, errors, warns)
+    if not a.hook:
+        print("\n".join(info))
+        if warns:
+            print("\nWarnings (%d, not errors):" % len(warns))
+            print("\n".join("  " + x for x in warns))
+        print("\nErrors (%d):" % len(errors) if errors else "\nNo errors.")
+    elif errors:
+        print("gewu check found %d errors; nothing was committed:" % len(errors))
+    if errors:
+        print("\n".join("  " + x for x in errors))
+    return 1 if errors else 0
+
+
+def cmd_guard(a):
+    """Called by the commit hook of old versions. Checks nothing, so that old projects can still commit."""
+    print("gewu: this project still has an old version; run gewu install --migrate to update.", file=sys.stderr)
+    return 0
+
+
+# ── checking quotes ──────────────────────────────────────────
+
+def texts_of(content, kinds=("text",)):
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, list):
+        return []
+    items = [x["text"] for x in content if isinstance(x, dict) and x.get("type") in kinds and isinstance(x.get("text"), str)]
+    return items + (["\n".join(items)] if len(items) > 1 else [])
+
+
+def from_other_agent(origin):
+    return isinstance(origin, dict) and origin.get("kind") in ("peer", "task-notification")
+
+
+def message(o):
+    """What the user or the agent said in one line of a transcript: (speaker, [texts]). Tool input and output, thinking and summaries do not count."""
+    kind = o.get("type")
+    msg = o.get("message") if isinstance(o.get("message"), dict) else {}
+    if kind in ("USER_INPUT", "PLANNER_RESPONSE"):                            # Antigravity
+        return ("user" if kind == "USER_INPUT" else "agent"), texts_of(o.get("content"))
+    if kind == "message":                                                     # pi
+        who = {"user": "user", "assistant": "agent"}.get(msg.get("role"))
+        return who, texts_of(msg.get("content")) if who else []
+    if kind == "response_item":                                               # Codex
+        p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
+        if p.get("type") != "message":
+            return None, []
+        if p.get("role") == "assistant":
+            return "agent", texts_of(p.get("content"), ("output_text", "text"))
+        meta = p.get("internal_chat_message_metadata_passthrough") or {}
+        if p.get("role") == "user" and "user.text" in str(meta.get("content_item_kinds")):
+            return "user", texts_of(p.get("content"), ("input_text", "text"))
+        return None, []
+    if kind == "assistant":                                                   # Claude Code
+        return "agent", texts_of(msg.get("content"))
+    if kind == "user":
+        if o.get("isMeta") or o.get("isCompactSummary") or from_other_agent(o.get("origin")):
+            return None, []
+        got = texts_of(msg.get("content"))
+        res = o.get("toolUseResult")
+        if isinstance(res, dict) and isinstance(res.get("answers"), dict):
+            got += [v for v in res["answers"].values() if isinstance(v, str)]
+        return "user", got
+    if kind == "attachment":
+        att = o.get("attachment") if isinstance(o.get("attachment"), dict) else {}
+        if att.get("type") == "queued_command" and att.get("commandMode", "prompt") == "prompt" \
+                and not from_other_agent(att.get("origin")) and not from_other_agent(o.get("origin")):
+            return "user", texts_of(att.get("prompt"))
+    return None, []
+
+
+def squeeze(text):
+    return re.sub(r"\s+", "", text)
+
+
+def load_record(path):
+    out = []
+    with open(str(path), encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(o, dict):
+                who, got = message(o)
+                out += [(who, squeeze(t), o.get("timestamp") or o.get("created_at") or "") for t in got]
+    return out
+
+
+def cmd_quote_check(a):
+    path = Path(a.file)
+    if not path.is_file():
+        raise Stop("no such file: %s" % path)
+    root, cache, bad, total = find_project(path.resolve().parent), {}, 0, 0
+    current = None
+    quotes, broken = [], []
+    for n, line in enumerate(read(path).splitlines(), 1):
+        start = re.match(r"\s*<!--\s*quote\s+(\S+)\s+(.+?)\s*-->\s*$", line)
+        if start:
+            if current:
+                broken.append((current[0], 'there is no "end quote"'))
+            current = (n, start.group(1), start.group(2), [])
+        elif re.match(r"\s*<!--\s*end quote\s*-->\s*$", line):
+            if current:
+                quotes.append(current)
+            else:
+                broken.append((n, '"end quote" without a matching start before it'))
+            current = None
+        elif re.match(r"\s*<!--\s*(end\s*)?quote\b", line):
+            broken.append((n, "malformed marker; it should be <!-- quote user|agent|file path --> or <!-- end quote -->"))
+        elif current:
+            current[3].append(line)
+    if current:
+        broken.append((current[0], 'there is no "end quote"'))
+    for n, why in broken:
+        print("line %d: failed, %s" % (n, why))
+    for n, who, src, body in quotes:
+        ok, why = check_quote(who, src, squeeze("\n".join(body)), path.resolve().parent, root, cache)
+        print("line %d: %s, %s" % (n, "passed" if ok else "failed", why))
+        bad += not ok
+    bad, total = bad + len(broken), len(quotes) + len(broken)
+    if not total:
+        raise Stop("no quote markers found. gewu-note, section 2, shows how to write them")
+    print("\n%d passages, %d failed." % (total, bad) if bad else "\n%d passages, all passed." % total)
+    return 1 if bad else 0
+
+
+def check_quote(who, src, want, here, root, cache):
+    if who not in ("user", "agent", "file"):
+        return False, "the speaker has to be \"user\", \"agent\" or \"file\", not \"%s\"" % who
+    if not want:
+        return False, "the quote is empty"
+    raw = os.path.expanduser(src)
+    found = [p for p in (root / raw, here / raw) if p.is_file()]
+    if not found:
+        return False, "source %s not found" % src
+    path = found[0]
+    if who == "file":
+        if path not in cache:
+            cache[path] = squeeze(path.read_text(encoding="utf-8", errors="replace"))
+        return (True, "found in %s" % src) if want in cache[path] else (False, "this text is not in %s" % src)
+    if path.name == "transcript.jsonl":
+        return False, "transcript.jsonl truncates long text; use transcript_full.jsonl beside it"
+    key = (str(path), "session")
+    if key not in cache:
+        cache[key] = load_record(path)
+    hits = [x for x in cache[key] if want in x[1]]
+    for speaker, _, when in hits:
+        if speaker == who:
+            return True, "said by the %s%s" % (who, ", " + str(when) if when else "")
+    if hits:
+        return False, "wrong speaker; the source has \"%s\"" % hits[0][0]
+    return False, "this text is not in the messages of the source"
+
+
+# ── appending a row to the record ────────────────────────────
+
+def cell(text):
+    """One table cell: no newlines or vertical bars."""
+    return " ".join(text.replace("|", "／").split())
+
+
+def cmd_row(a):
+    if a.type not in TYPES:
+        raise Stop("the type has to be one of %s, not \"%s\"" % (", ".join(TYPES), a.type))
+    saw, old, new = cell(a.saw or ""), cell(a.old or ""), cell(a.new or "")
+    if not saw:
+        raise Stop("--saw cannot be empty: say what was seen, with the evidence as a path")
+    if a.type == "change" and not (old and new):
+        raise Stop("type \"change\" needs both --from and --to")
+    name = a.line.rstrip("/")
+    if not name or name.startswith(".") or "/" in name or "\\" in name or name in DIRS:
+        raise Stop("bad line name: %s. Give only the line's directory name, e.g. tile-drying" % a.line)
+    root = find_project(".")
+    path = root / name / "record.md"
+    thought = "%s → %s" % (old, new) if old and new else old or new
+    row = "| %s | %s | %s | %s |\n" % (datetime.date.today().isoformat(), saw, thought, a.type)
+    import fcntl
+    path.parent.mkdir(exist_ok=True)
+    with open(str(path), "a+b") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)          # several agents appending at once take turns
+        f.seek(0)
+        text = f.read().decode("utf-8", "surrogateescape")
+        lead = ""
+        if not text:
+            lead = read(SRC / "templates" / "record.md").replace("LINE", name, 1)
+            lead += "" if lead.endswith("\n") else "\n"
+            print("created %s/record.md. The background paragraph still has to be written" % name)
+        else:
+            tail = ([x for x in norm(text).split("\n") if x.strip()] or [""])[-1]
+            if not tail.lstrip().startswith("|"):
+                raise Stop("%s/record.md does not end with the table; nothing was written. Move the table to the end first" % name)
+            blank = text.endswith("\n\n") or text.endswith("\n\r\n")
+            if blank:                          # drop blank lines after the table, or the new row would not join it
+                f.truncate(len(text.rstrip().encode("utf-8", "surrogateescape")))
+            lead = "" if text.endswith("\n") and not blank else "\n"
+        f.write((lead + row).encode("utf-8", "surrogateescape"))
+    print("appended to %s/record.md:\n%s" % (name, row), end="")
+    return 0
+
+
+# ── command line ─────────────────────────────────────────────
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        sys.exit("gewu: bad arguments: %s\nsee gewu %s" % (message, "--help"))
+
+
+HELP = """Usage:
+  gewu install              install into the current project; rerun to update
+  gewu install --dry-run    only list what would change
+  gewu install --hook       also install a commit hook that runs gewu check
+  gewu install --force      overwrite files that were changed locally
+  gewu install --migrate    clean up what an old version of gewu left, then install
+  gewu install --global     install into the home directory, for all projects
+  gewu uninstall            remove gewu; keeps research files and preferences.md
+                            for a global install: gewu uninstall --global
+  gewu check                show where things stand; check file locations, headings, figures and large files
+  gewu quote-check <file>   check that every quoted passage is word for word in its source
+  gewu row <line> --saw 'what was seen' --from 'old idea' --to 'new idea' --type change
+                            append a row to that line's record.md; the date is filled in
+"""
+
+
+def main():
+    if len(sys.argv) < 2 or any(x in ("-h", "--help") for x in sys.argv[1:]):
+        print(HELP, end="")
+        return 0
+    ap = Parser(prog="gewu", add_help=False)
+    sub = ap.add_subparsers(dest="cmd", parser_class=Parser)
+    p = sub.add_parser("install", add_help=False)
+    p.add_argument("dir", nargs="?", default=".")
+    for x in ("--dry-run", "--hook", "--force", "--migrate"):
+        p.add_argument(x, action="store_true")
+    p.add_argument("--global", dest="is_global", action="store_true")
+    p.set_defaults(fn=cmd_install)
+    p = sub.add_parser("uninstall", add_help=False)
+    p.add_argument("dir", nargs="?", default=".")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--global", dest="is_global", action="store_true")
+    p.set_defaults(fn=cmd_uninstall)
+    p = sub.add_parser("check", add_help=False)
+    p.add_argument("dir", nargs="?", default=".")
+    p.add_argument("--hook", action="store_true")
+    p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("quote-check", add_help=False)
+    p.add_argument("file")
+    p.set_defaults(fn=cmd_quote_check)
+    p = sub.add_parser("row", add_help=False)
+    p.add_argument("line")
+    p.add_argument("--saw", required=True)
+    p.add_argument("--from", dest="old")
+    p.add_argument("--to", dest="new")
+    p.add_argument("--type", required=True)
+    p.set_defaults(fn=cmd_row)
+    p = sub.add_parser("guard", add_help=False)
+    p.set_defaults(fn=cmd_guard)
+    a = ap.parse_args()
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        sys.exit(main())
+    except (Stop, OSError) as e:
+        sys.exit("gewu: %s" % e)
